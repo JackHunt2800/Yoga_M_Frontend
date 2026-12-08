@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import {
   auth,
   signInWithGoogle,
@@ -8,7 +8,7 @@ import {
   isConfiguredFirebase,
 } from '../lib/firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { api } from '../lib/api';
+import { api, ApiError, UserProfileResponse } from '../lib/api';
 
 export interface AppUser {
   uid: string;
@@ -34,81 +34,106 @@ const AuthContext = createContext<AuthContextType>({
   isFirebaseLive: false,
 });
 
+function buildFallbackProfile(fbUser: FirebaseUser): AppUser {
+  return {
+    uid: fbUser.uid,
+    email: fbUser.email || '',
+    displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Practitioner',
+    photoURL: fbUser.photoURL || '',
+    role: 'student', // Default is student unless registered as teacher in database
+  };
+}
+
+function mapProfileResponse(profile: Partial<UserProfileResponse>, fallback: AppUser): AppUser {
+  return {
+    uid: profile.uid || fallback.uid,
+    email: profile.email || fallback.email,
+    displayName: profile.displayName || fallback.displayName,
+    photoURL: profile.photoURL || fallback.photoURL,
+    role: profile.role === 'teacher' ? 'teacher' : 'student',
+  };
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<AppUser | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isFirebaseLive, setIsFirebaseLive] = useState<boolean>(false);
+  const inFlightSyncRef = useRef<Map<string, Promise<AppUser>>>(new Map());
+
+  const syncUserProfile = useCallback((fbUser: FirebaseUser): Promise<AppUser> => {
+    const existingSync = inFlightSyncRef.current.get(fbUser.uid);
+    if (existingSync) {
+      return existingSync;
+    }
+
+    const syncPromise = (async (): Promise<AppUser> => {
+      const fallback = buildFallbackProfile(fbUser);
+
+      try {
+        const token = await fbUser.getIdToken();
+        let profile: Partial<UserProfileResponse> | null = null;
+
+        try {
+          profile = await api.getMe(token, fbUser.uid);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404 && fallback.email) {
+            profile = await api.createStudent(fallback.email, fallback.displayName);
+          } else {
+            throw err;
+          }
+        }
+
+        if (!profile?.uid && fallback.email) {
+          profile = await api.createStudent(fallback.email, fallback.displayName);
+        }
+
+        if (profile) {
+          return mapProfileResponse(profile, fallback);
+        }
+      } catch (err) {
+        console.warn('Failed to sync user profile with backend:', err);
+      }
+
+      return fallback;
+    })().finally(() => {
+      inFlightSyncRef.current.delete(fbUser.uid);
+    });
+
+    inFlightSyncRef.current.set(fbUser.uid, syncPromise);
+    return syncPromise;
+  }, []);
 
   useEffect(() => {
     setIsFirebaseLive(!!isConfiguredFirebase());
 
     if (isConfiguredFirebase()) {
+      let isMounted = true;
       const unsubscribe = onAuthStateChanged(auth, async (fbUser: FirebaseUser | null) => {
         if (fbUser) {
-          let currentProfile: AppUser = {
-            uid: fbUser.uid,
-            email: fbUser.email || '',
-            displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Practitioner',
-            photoURL: fbUser.photoURL || '',
-            role: 'student', // Default is student unless registered as teacher in database
-          };
-
-          try {
-            const token = await fbUser.getIdToken();
-            const me = await api.getMe(token, fbUser.uid);
-            if (me) {
-              currentProfile = {
-                uid: me.uid || fbUser.uid,
-                email: me.email || fbUser.email || '',
-                displayName: me.displayName || fbUser.displayName || 'Practitioner',
-                photoURL: me.photoURL || fbUser.photoURL || '',
-                role: me.role === 'teacher' ? 'teacher' : 'student',
-              };
-            }
-          } catch {
-            // Keep student profile if backend query fails
-          }
-
+          const currentProfile = await syncUserProfile(fbUser);
+          if (!isMounted) return;
           setUser(currentProfile);
         } else {
+          if (!isMounted) return;
           setUser(null);
         }
-        setLoading(false);
+        if (isMounted) {
+          setLoading(false);
+        }
       });
-      return () => unsubscribe();
+      return () => {
+        isMounted = false;
+        unsubscribe();
+      };
     } else {
       setLoading(false);
     }
-  }, []);
+  }, [syncUserProfile]);
 
   const loginWithGoogleHandler = async () => {
     try {
       const cred = await signInWithGoogle();
-
-      let currentProfile: AppUser = {
-        uid: cred.user.uid,
-        email: cred.user.email || '',
-        displayName: cred.user.displayName || cred.user.email?.split('@')[0] || 'Practitioner',
-        photoURL: cred.user.photoURL || '',
-        role: 'student',
-      };
-
-      try {
-        const token = await cred.user.getIdToken();
-        const me = await api.getMe(token, cred.user.uid);
-        if (me) {
-          currentProfile = {
-            uid: me.uid || cred.user.uid,
-            email: me.email || cred.user.email || '',
-            displayName: me.displayName || cred.user.displayName || 'Practitioner',
-            photoURL: me.photoURL || cred.user.photoURL || '',
-            role: me.role === 'teacher' ? 'teacher' : 'student',
-          };
-        }
-      } catch {
-        // Keep profile
-      }
-
+      const currentProfile = await syncUserProfile(cred.user);
       setUser(currentProfile);
     } catch (err: any) {
       console.error('Google Sign-In failed:', err);

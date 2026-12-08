@@ -106,6 +106,24 @@ export interface ProfileSettings {
   gender?: string;
 }
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function parseJsonResponse<T>(res: Response, fallbackMessage: string): Promise<T> {
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new ApiError(err.message || fallbackMessage, res.status);
+  }
+  return res.json();
+}
+
 export const api = {
   async getMetrics(): Promise<StudioMetrics> {
     const res = await fetch(`${API_BASE_URL}/curriculum/metrics`, { cache: 'no-store' });
@@ -271,6 +289,7 @@ export const api = {
     uid: string;
     email: string;
     displayName: string;
+    photoURL?: string;
     role: 'student';
     streakDays: number;
     createdAt: string;
@@ -280,11 +299,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, displayName }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to create student account');
-    }
-    return res.json();
+    return parseJsonResponse(res, 'Failed to create student account');
   },
 
   async getMe(token?: string, userId?: string): Promise<UserProfileResponse> {
@@ -292,9 +307,8 @@ export const api = {
     const headers: Record<string, string> = { ...authHeaders };
     if (token) headers['Authorization'] = `Bearer ${token}`;
     const query = userId ? `?userId=${encodeURIComponent(userId)}` : '';
-    const res = await fetch(`${API_BASE_URL}/auth/me${query}`, { headers, cache: 'no-store' });
-    if (!res.ok) throw new Error('Failed to fetch user profile');
-    return res.json();
+    const res = await fetch(`${API_BASE_URL}/users/me${query}`, { headers, cache: 'no-store' });
+    return parseJsonResponse(res, 'Failed to fetch user profile');
   },
 
   async updateMe(token: string | undefined, updates: ProfileSettings): Promise<UserProfileResponse> {
@@ -304,23 +318,21 @@ export const api = {
       ...authHeaders,
     };
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch(`${API_BASE_URL}/auth/me`, {
+    const res = await fetch(`${API_BASE_URL}/users/me`, {
       method: 'PUT',
       headers,
       body: JSON.stringify(updates),
     });
-    if (!res.ok) throw new Error('Failed to update user profile');
-    return res.json();
+    return parseJsonResponse(res, 'Failed to update user profile');
   },
 
   async getUsers(role?: 'teacher' | 'student'): Promise<any[]> {
     const authHeaders = await getAuthHeaders();
     const query = role ? `?role=${role}` : '';
-    const res = await fetch(`${API_BASE_URL}/auth/users${query}`, {
+    const res = await fetch(`${API_BASE_URL}/users${query}`, {
       headers: { ...authHeaders },
       cache: 'no-store',
     });
-    if (!res.ok) throw new Error('Failed to fetch users');
-    return res.json();
+    return parseJsonResponse(res, 'Failed to fetch users');
   },
 };
